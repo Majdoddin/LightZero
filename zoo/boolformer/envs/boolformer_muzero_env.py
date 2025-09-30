@@ -202,14 +202,20 @@ class BoolformerMuZeroEnv(BaseEnv):
         Returns:
             reward: +1 if correct, -1 if incorrect, 0 if invalid
         """
-        # TODO: Implement formula evaluation
-        # 1. Convert token IDs to formula string
-        # 2. Parse and evaluate formula on all truth table entries
-        # 3. Compare with expected outputs
-        # 4. Return +1 if perfect match, -1 otherwise
+        # Dummy implementation: reward based on formula length
+        # Prefer shorter formulas (encourage efficiency)
+        if len(self.current_formula) == 0:
+            return -1.0
 
-        # Placeholder: random reward
-        return np.random.choice([-1, 1])
+        # Simple heuristic: penalize very short or very long formulas
+        length = len(self.current_formula)
+        if length < 3:
+            return -1.0
+        elif length > self.max_formula_length * 0.8:
+            return -0.5
+        else:
+            # Random reward for now (will implement proper checking later)
+            return float(np.random.choice([-1.0, 1.0]))
 
     def seed(self, seed: int, dynamic_seed: bool = True) -> None:
         """

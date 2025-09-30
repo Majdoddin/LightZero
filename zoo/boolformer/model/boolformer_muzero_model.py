@@ -47,6 +47,7 @@ class BoolformerMuZeroModel(TransformerModel):
         config: ConfigTransformer,
         input_vocab: Vocabulary,
         output_vocab: Vocabulary,
+        max_truth_table_size: int = 2048,
         **kwargs
     ):
         """
@@ -56,9 +57,32 @@ class BoolformerMuZeroModel(TransformerModel):
             config: Transformer configuration
             input_vocab: Vocabulary for input (truth table tokens)
             output_vocab: Vocabulary for output (formula tokens)
+            max_truth_table_size: Maximum truth table size (for position embeddings)
         """
+        # Store max size before calling super
+        self.max_truth_table_size = max_truth_table_size
+
         # Initialize parent TransformerModel
         super().__init__(config, input_vocab, output_vocab)
+
+        # Fix encoder position embeddings for longer sequences
+        # BERT defaults to max_position_embeddings=512, but we need support for truth tables up to 1024 or 2048
+        from transformers import BertConfig
+        self.encoder.config.max_position_embeddings = max_truth_table_size
+        # Reinitialize position embeddings with larger size
+        self.encoder.embeddings.position_embeddings = nn.Embedding(max_truth_table_size, config.D_MODEL)
+        # Register new buffer for position_ids
+        self.encoder.embeddings.register_buffer(
+            "position_ids",
+            torch.arange(max_truth_table_size).expand((1, -1)),
+            persistent=False
+        )
+        # Fix token_type_ids buffer size
+        self.encoder.embeddings.register_buffer(
+            "token_type_ids",
+            torch.zeros((1, max_truth_table_size), dtype=torch.long),
+            persistent=False
+        )
 
         # Add value head for MuZero
         self.value_head = nn.Sequential(
@@ -75,7 +99,7 @@ class BoolformerMuZeroModel(TransformerModel):
         Called once at the start of each MCTS search.
 
         Args:
-            observation: [batch_size, num_entries, entry_dim] truth table
+            observation: [batch_size, num_entries, entry_dim] truth table (integer values)
 
         Returns:
             BoolformerMZNetworkOutput with encoded truth table and initial state
@@ -83,11 +107,20 @@ class BoolformerMuZeroModel(TransformerModel):
         batch_size = observation.shape[0]
         device = observation.device
 
-        # Encode truth table using parent's encoder
+        # Encode truth table: embed + dim_reduce (following parent's forward() logic)
+        # observation: [batch, num_entries, entry_dim] with integer values 0 or 1
         src_emb = self.src_input_emb(observation)  # [batch, num_entries, entry_dim, d_embed]
-        src_emb = src_emb.reshape(batch_size, observation.shape[1], -1)
-        src_emb = self.dim_reduce(src_emb)  # [batch, num_entries, d_model]
-        encoder_outputs = self.encoder(src_emb)  # [batch, num_entries, d_model]
+        src_emb = src_emb.reshape(batch_size, observation.shape[1], -1)  # [batch, num_entries, entry_dim * d_embed]
+        src = self.dim_reduce(src_emb)  # [batch, num_entries, d_model]
+
+        # Pass through encoder using inputs_embeds (already embedded)
+        # Need to provide position_ids for sequences longer than 512
+        num_entries = observation.shape[1]
+        position_ids = torch.arange(num_entries, device=device)[None, :].expand(batch_size, -1)
+        encoder_outputs = self.encoder(
+            inputs_embeds=src,
+            position_ids=position_ids
+        ).last_hidden_state  # [batch, num_entries, d_model]
 
         # Initial state: SOS token
         sos_id = self.output_vocab.token_to_id.get("<SOS>", 0)
@@ -152,8 +185,8 @@ class BoolformerMuZeroModel(TransformerModel):
         Predict next token and value using decoder.
 
         Args:
-            formula_tokens: [batch_size, seq_len]
-            encoder_outputs: [batch_size, num_entries, d_model]
+            formula_tokens: [batch_size, seq_len] token IDs
+            encoder_outputs: [batch_size, num_entries, d_model] encoder hidden states
 
         Returns:
             policy_logits: [batch_size, vocab_size]
@@ -161,28 +194,37 @@ class BoolformerMuZeroModel(TransformerModel):
         """
         batch_size, seq_len = formula_tokens.shape
 
-        # Embed with positional encoding
-        tgt_emb = self.tgt_input_emb(formula_tokens)
+        # Embed with positional encoding (following parent's forward() logic)
+        tgt_emb = self.tgt_input_emb(formula_tokens)  # [batch, seq_len, d_model]
         pos_ids = torch.arange(seq_len, device=formula_tokens.device)[None, :]
-        tgt = tgt_emb + self.tgt_position_emb(pos_ids)
+        tgt = tgt_emb + self.tgt_position_emb(pos_ids)  # [batch, seq_len, d_model]
         tgt = tgt.float()
 
-        # Get causal mask
-        tgt_mask = self.get_mask(seq_len) if seq_len > 0 else None
-
-        # Decode with cross-attention
+        # Use HF decoder with inputs_embeds and encoder_hidden_states
+        # GPT2 returns hidden_states, not last_hidden_state
         decoder_output = self.decoder(
-            tgt=tgt,
-            memory=encoder_outputs,
-            tgt_mask=tgt_mask,
-            tgt_is_causal=True
+            inputs_embeds=tgt,
+            encoder_hidden_states=encoder_outputs,
+            use_cache=False,
+            output_hidden_states=True
         )
+        # GPT2: use .hidden_states[-1] for last layer output
+        last_layer_output = decoder_output.hidden_states[-1] if hasattr(decoder_output, 'hidden_states') and decoder_output.hidden_states else decoder_output.logits
+
+        # If we got logits, we need the hidden states before the lm_head
+        # For GPT2: hidden_states is a tuple of all layers, we want the last one
+        if hasattr(decoder_output, 'hidden_states') and decoder_output.hidden_states:
+            hidden = decoder_output.hidden_states[-1]  # [batch, seq_len, d_model]
+        else:
+            # Fallback: if no hidden states, this won't work properly
+            # This shouldn't happen with output_hidden_states=True
+            raise ValueError("Decoder did not return hidden_states")
 
         # Get last hidden state
-        last_hidden = decoder_output[:, -1, :]
+        last_hidden = hidden[:, -1, :]  # [batch, d_model]
 
         # Compute policy and value
-        policy_logits = self.output_layer(last_hidden)
-        value = self.value_head(last_hidden)
+        policy_logits = self.output_layer(last_hidden)  # [batch, vocab_size]
+        value = self.value_head(last_hidden)  # [batch, 1]
 
         return policy_logits, value
