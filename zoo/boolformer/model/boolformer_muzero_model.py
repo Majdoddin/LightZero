@@ -24,14 +24,13 @@ from src.ConfigClasses import ConfigTransformer
 @dataclass
 class BoolformerMZNetworkOutput:
     """
-    Extended MuZero network output for Boolformer.
-    Adds encoder_outputs field that flows through MCTS.
+    MuZero network output for Boolformer.
+    latent_state is a dict containing both formula tokens and encoder outputs.
     """
     value: torch.Tensor         # [batch_size] - estimated value
     reward: torch.Tensor        # [batch_size] - reward
     policy_logits: torch.Tensor # [batch_size, vocab_size] - next token distribution
-    latent_state: torch.Tensor  # [batch_size, num_tokens] - formula tokens so far
-    encoder_outputs: torch.Tensor  # [batch_size, seq_len, hidden_dim] - encoded truth tables
+    latent_state: dict          # Dict with 'formula_tokens' and 'encoder_outputs'
 
 
 @MODEL_REGISTRY.register('BoolformerMuZeroModel')
@@ -61,6 +60,16 @@ class BoolformerMuZeroModel(TransformerModel):
         """
         # Store max size before calling super
         self.max_truth_table_size = max_truth_table_size
+
+        # AlphaZero mode: scalar values (support size = 1)
+        self.categorical_distribution = kwargs.get('categorical_distribution', False)
+        self.reward_support_size = 1
+        self.value_support_size = 1
+
+        # Store encoder outputs during MCTS - keyed by unique element ID
+        # TODO: Add cache cleanup to prevent memory leak when episodes finish
+        self._encoder_cache = {}
+        self._next_element_id = 0  # Counter for generating unique IDs
 
         # Initialize parent TransformerModel
         super().__init__(config, input_vocab, output_vocab)
@@ -104,18 +113,30 @@ class BoolformerMuZeroModel(TransformerModel):
         Returns:
             BoolformerMZNetworkOutput with encoded truth table and initial state
         """
-        batch_size = observation.shape[0]
+        # Handle observation shape - MuZero policy may flatten the observation
+        if observation.ndim == 2:
+            # Observation is [batch, flattened] - reshape to [batch, num_entries, entry_dim]
+            # From config: observation_shape=(16, 5), so flatten size is 80
+            batch_size = observation.shape[0]
+            observation = observation.reshape(batch_size, 16, 5)
+        elif observation.ndim == 4:
+            # Observation might be [batch, channels, height, width] - squeeze channel dim
+            batch_size = observation.shape[0]
+            observation = observation.squeeze(1)  # Remove channel dimension
+
+        batch_size, num_entries, entry_dim = observation.shape
         device = observation.device
 
         # Encode truth table: embed + dim_reduce (following parent's forward() logic)
-        # observation: [batch, num_entries, entry_dim] with integer values 0 or 1
+        # observation: [batch, num_entries, entry_dim] with float values (0.0, 1.0)
+        # Convert to integer indices for embedding
+        observation = observation.long()  # [batch, num_entries, entry_dim] with integer values 0 or 1
         src_emb = self.src_input_emb(observation)  # [batch, num_entries, entry_dim, d_embed]
-        src_emb = src_emb.reshape(batch_size, observation.shape[1], -1)  # [batch, num_entries, entry_dim * d_embed]
+        src_emb = src_emb.reshape(batch_size, num_entries, entry_dim * self.d_embed)  # [batch, num_entries, entry_dim * d_embed]
         src = self.dim_reduce(src_emb)  # [batch, num_entries, d_model]
 
         # Pass through encoder using inputs_embeds (already embedded)
         # Need to provide position_ids for sequences longer than 512
-        num_entries = observation.shape[1]
         position_ids = torch.arange(num_entries, device=device)[None, :].expand(batch_size, -1)
         encoder_outputs = self.encoder(
             inputs_embeds=src,
@@ -124,23 +145,31 @@ class BoolformerMuZeroModel(TransformerModel):
 
         # Initial state: SOS token
         sos_id = self.output_vocab.token_to_id.get("<SOS>", 0)
-        latent_state = torch.full((batch_size, 1), sos_id, dtype=torch.long, device=device)
+        formula_tokens = torch.full((batch_size, 1), sos_id, dtype=torch.long, device=device)
 
         # Predict first token
-        policy_logits, value = self._predict_next_token(latent_state, encoder_outputs)
+        policy_logits, value = self._predict_next_token(formula_tokens, encoder_outputs)
+
+        # Cache encoder_outputs for each element with unique ID
+        # Prepend element_id as first token: [element_id, SOS, ...]
+        for i in range(batch_size):
+            self._encoder_cache[self._next_element_id + i] = encoder_outputs[i:i+1]  # [1, num_entries, d_model]
+
+        element_id_tokens = torch.arange(self._next_element_id, self._next_element_id + batch_size, dtype=torch.long, device=device).unsqueeze(1)
+        self._next_element_id += batch_size
+
+        latent_state = torch.cat([element_id_tokens, formula_tokens], dim=1)  # [batch, 2]: [element_id, SOS]
 
         return BoolformerMZNetworkOutput(
             value=value.squeeze(-1),
             reward=torch.zeros(batch_size, device=device),
             policy_logits=policy_logits,
-            latent_state=latent_state,
-            encoder_outputs=encoder_outputs
+            latent_state=latent_state
         )
 
     def recurrent_inference(
         self,
         latent_state: torch.Tensor,
-        encoder_outputs: torch.Tensor,
         action: torch.Tensor
     ) -> BoolformerMZNetworkOutput:
         """
@@ -149,8 +178,7 @@ class BoolformerMuZeroModel(TransformerModel):
         Called during MCTS to expand nodes.
 
         Args:
-            latent_state: [batch_size, seq_len] formula tokens
-            encoder_outputs: [batch_size, num_entries, d_model] encoded truth table
+            latent_state: [batch_size, seq_len] where first token is element_id
             action: [batch_size] next token to append
 
         Returns:
@@ -159,21 +187,31 @@ class BoolformerMuZeroModel(TransformerModel):
         device = latent_state.device
         batch_size = latent_state.shape[0]
 
+        # Extract element_ids from first token and retrieve encoder_outputs
+        element_ids = latent_state[:, 0].cpu().numpy()  # [batch_size]
+        encoder_outputs_list = [self._encoder_cache[int(eid)] for eid in element_ids]
+        encoder_outputs = torch.cat(encoder_outputs_list, dim=0)  # [batch_size, num_entries, d_model]
+
+        # Extract formula tokens (skip first element_id token)
+        formula_tokens = latent_state[:, 1:]  # [batch_size, seq_len - 1]
+
         # Append action token
-        next_latent_state = torch.cat([latent_state, action.unsqueeze(1)], dim=1)
+        next_formula_tokens = torch.cat([formula_tokens, action.unsqueeze(1)], dim=1)
 
         # Compute reward (TODO: check formula correctness)
         reward = torch.zeros(batch_size, device=device)
 
         # Predict next token
-        policy_logits, value = self._predict_next_token(next_latent_state, encoder_outputs)
+        policy_logits, value = self._predict_next_token(next_formula_tokens, encoder_outputs)
+
+        # Build new latent state with element_id prepended
+        next_latent_state = torch.cat([latent_state[:, 0:1], next_formula_tokens], dim=1)
 
         return BoolformerMZNetworkOutput(
             value=value.squeeze(-1),
             reward=reward,
             policy_logits=policy_logits,
-            latent_state=next_latent_state,
-            encoder_outputs=encoder_outputs  # Pass through unchanged
+            latent_state=next_latent_state
         )
 
     def _predict_next_token(
