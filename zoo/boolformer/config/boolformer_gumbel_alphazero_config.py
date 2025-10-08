@@ -115,4 +115,22 @@ create_config = boolformer_gumbel_alphazero_create_config
 
 if __name__ == '__main__':
     from lzero.entry import train_alphazero
-    train_alphazero([main_config, create_config], seed=0, max_env_step=max_env_step)
+    from zoo.boolformer.model.boolformer_alphazero_model import BoolformerAlphaZeroModel
+    import torch
+
+    # Create custom model
+    model = BoolformerAlphaZeroModel(
+        observation_shape=(max_formula_length,),
+        action_space_size=action_space_size,
+        num_variables=num_variables,
+        max_formula_length=max_formula_length,
+        d_model=128,
+        encoder_layers=1,
+        encoder_heads=4,
+        value_support_size=1,
+    )
+
+    if main_config.policy.cuda and torch.cuda.is_available():
+        model = model.cuda()
+
+    train_alphazero([main_config, create_config], seed=0, model=model, max_env_step=max_env_step)
