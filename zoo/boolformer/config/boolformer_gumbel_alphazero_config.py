@@ -9,17 +9,17 @@ from easydict import EasyDict
 # ==============================================================
 # User-configurable parameters
 # ==============================================================
-num_variables = 10
+num_variables = 3#10
 max_formula_length = 20
 vocab_size = 8  # AND, OR, NOT, XOR, NAND, NOR, XNOR, IMP
 action_space_size = vocab_size + 3  # +3 for SOS, EOS, PAD
 
-collector_env_num = 8
-evaluator_env_num = 3
-n_episode = 8
-num_simulations = 50
-update_per_collect = 100
-batch_size = 256
+collector_env_num = 2 # 8
+evaluator_env_num = 2 #3
+n_episode = 2 # 8
+num_simulations = 3 #50
+update_per_collect = 2 #100
+batch_size = 2 #256
 max_env_step = int(1e5)
 mcts_ctree = True
 
@@ -76,7 +76,7 @@ boolformer_gumbel_alphazero_config = dict(
         # Gumbel-specific
         mcts=dict(
             num_simulations=num_simulations,
-            max_num_considered_actions=4,  # Sequential halving parameter
+            max_num_considered_actions=2,  # Sequential halving parameter
         ),
 
         n_episode=n_episode,
